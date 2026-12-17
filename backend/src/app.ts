@@ -25,9 +25,21 @@ const corsOptions = {
   credentials: true,
 };
 
+export function redactSensitiveUrl(rawUrl: string): string {
+  if (!rawUrl || !rawUrl.includes('?')) return rawUrl;
+  return rawUrl.replace(/([?&](?:token|ticket)=)[^&#]*/gi, '$1[REDACTED]');
+}
+
+morgan.token('redacted-url', (req: express.Request) =>
+  redactSensitiveUrl(req.originalUrl || req.url || '')
+);
+
+const MORGAN_REDACTED_COMBINED =
+  ':remote-addr - :remote-user [:date[clf]] ":method :redacted-url HTTP/:http-version" :status :res[content-length] ":referrer" ":user-agent"';
+
 app.use(cors(corsOptions));
 app.use(cookieParser());
-app.use(morgan('combined', { stream }));
+app.use(morgan(MORGAN_REDACTED_COMBINED, { stream }));
 app.use(helmet());
 
 const limiter = rateLimit({

@@ -2,7 +2,9 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import request from 'supertest';
 import { Keypair, Networks, Transaction, WebAuth } from '@stellar/stellar-sdk';
 import jwt from 'jsonwebtoken';
-import { app } from '../app.js';
+import http from 'http';
+import { app, redactSensitiveUrl } from '../app.js';
+import { clearSseTickets, issueSseTicket } from '../modules/auth/sseTicketStore.js';
 import { env } from '../config/env.js';
 import { serverKeypair } from '../config/stellar.js';
 import { supabase } from '../config/supabase.js';
@@ -313,6 +315,120 @@ describe('Stellar SEP-0010 Cryptographic Web Authentication', () => {
       mockUsersTable({ existing: true });
       const good = await request(app).post('/api/auth/verify').send({ transaction: goodTx.toXDR() });
       expect(good.status).toBe(200);
+    });
+  });
+
+  describe('Short-Lived One-Time Opaque SSE Stream Tickets & Morgan Redaction (#362)', () => {
+    const sseUserAddress = Keypair.random().publicKey();
+    const sseUserToken = jwt.sign(
+      { sub: sseUserAddress, role: 'user', is_client: true, is_freelancer: true },
+      env.jwtSecret,
+      { expiresIn: '1h' }
+    );
+
+    beforeEach(() => {
+      clearSseTickets();
+    });
+
+    it('POST /api/auth/sse-ticket rejects unauthenticated callers with 401', async () => {
+      const res = await request(app).post('/api/auth/sse-ticket');
+      expect(res.status).toBe(401);
+    });
+
+    it('POST /api/auth/sse-ticket issues a 30-second opaque ticket via Bearer header or HttpOnly cookie', async () => {
+      const bearerRes = await request(app)
+        .post('/api/auth/sse-ticket')
+        .set('Authorization', `Bearer ${sseUserToken}`);
+      expect(bearerRes.status).toBe(200);
+      expect(typeof bearerRes.body.ticket).toBe('string');
+      expect(bearerRes.body.ticket.length).toBeGreaterThanOrEqual(40);
+      expect(bearerRes.body.expires_in).toBe(30);
+
+      const cookieRes = await request(app)
+        .post('/api/auth/sse-ticket')
+        .set('Cookie', [`token=${sseUserToken}`]);
+      expect(cookieRes.status).toBe(200);
+      expect(cookieRes.body.ticket).toBeTruthy();
+      expect(cookieRes.body.ticket).not.toBe(bearerRes.body.ticket);
+    });
+
+    it('opens SSE stream once (200) with a minted ticket and rejects a second use of the same ticket with 401', async () => {
+      const server = http.createServer(app);
+      await new Promise<void>((resolve) => server.listen(0, resolve));
+      const port = (server.address() as any).port;
+
+      try {
+        const mintRes = await request(app)
+          .post('/api/auth/sse-ticket')
+          .set('Authorization', `Bearer ${sseUserToken}`);
+        expect(mintRes.status).toBe(200);
+        const ticket = mintRes.body.ticket;
+
+        // First stream open succeeds (200)
+        await new Promise<void>((resolve, reject) => {
+          const req = http.get(
+            `http://127.0.0.1:${port}/api/notifications/stream/${sseUserAddress}?ticket=${encodeURIComponent(ticket)}`,
+            (res) => {
+              try {
+                expect(res.statusCode).toBe(200);
+                expect(res.headers['content-type']).toContain('text/event-stream');
+              } catch (err) {
+                req.destroy();
+                reject(err);
+                return;
+              }
+              res.on('data', (chunk) => {
+                if (chunk.toString().includes('event: connected')) {
+                  req.destroy();
+                  resolve();
+                }
+              });
+            }
+          );
+          req.on('error', (err) => {
+            if ((err as any).code === 'ECONNRESET') return;
+            reject(err);
+          });
+        });
+
+        // Second use of the exact same ticket MUST return 401
+        const secondUse = await request(app).get(
+          `/api/notifications/stream/${sseUserAddress}?ticket=${encodeURIComponent(ticket)}`
+        );
+        expect(secondUse.status).toBe(401);
+        expect(secondUse.body.error).toContain('ticket');
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    });
+
+    it('rejects expired SSE tickets and plaintext ?token= query parameters with 401', async () => {
+      const { ticket: expiredTicket } = await issueSseTicket(
+        { stellar_address: sseUserAddress, role: 'user' },
+        -1
+      );
+
+      const expiredRes = await request(app).get(
+        `/api/notifications/stream/${sseUserAddress}?ticket=${encodeURIComponent(expiredTicket)}`
+      );
+      expect(expiredRes.status).toBe(401);
+
+      const plaintextJwtRes = await request(app).get(
+        `/api/notifications/stream/${sseUserAddress}?token=${encodeURIComponent(sseUserToken)}`
+      );
+      expect(plaintextJwtRes.status).toBe(401);
+    });
+
+    it('redacts token= and ticket= query parameters from Morgan access log URLs', () => {
+      expect(
+        redactSensitiveUrl('/api/notifications/stream?token=eyJhbGciOiJIUzI1NiJ9.secret&foo=bar')
+      ).toBe('/api/notifications/stream?token=[REDACTED]&foo=bar');
+
+      expect(
+        redactSensitiveUrl('/api/notifications/stream?foo=1&ticket=opaque_secret_ticket_123&bar=2')
+      ).toBe('/api/notifications/stream?foo=1&ticket=[REDACTED]&bar=2');
+
+      expect(redactSensitiveUrl('/api/projects?page=1&limit=6')).toBe('/api/projects?page=1&limit=6');
     });
   });
 });

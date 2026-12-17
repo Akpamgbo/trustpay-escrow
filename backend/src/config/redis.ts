@@ -69,6 +69,15 @@ end
 return {0, current}
 `;
 
+// Atomically gets and deletes a key (single-use ticket redemption compatible with all Redis versions).
+const GET_AND_DELETE_SCRIPT = `
+local val = redis.call('GET', KEYS[1])
+if val then
+  redis.call('DEL', KEYS[1])
+end
+return val
+`;
+
 export const redisCache = {
   isReady(): boolean {
     return isConnected && client !== null && client.status === 'ready';
@@ -159,6 +168,62 @@ export const redisCache = {
     } catch (err: any) {
       logger.warn(`[Redis] compareAndSwap error for key ${key}: ${err.message}`);
       return undefined;
+    }
+  },
+
+  /**
+   * Atomically fetches and deletes `key` in a single Lua script so single-use tickets
+   * cannot be redeemed twice concurrently. Returns `undefined` if Redis is unavailable.
+   */
+  async getAndDelete(key: string): Promise<string | null | undefined> {
+    if (!this.isReady() || !client) return undefined;
+    try {
+      const result = await client.eval(GET_AND_DELETE_SCRIPT, 1, key);
+      return result === null || result === undefined ? null : String(result);
+    } catch (err: any) {
+      logger.warn(`[Redis] getAndDelete error for key ${key}: ${err.message}`);
+      return undefined;
+    }
+  },
+
+  /**
+   * Publishes a message to a Redis Pub/Sub channel when connected.
+   */
+  async publish(channel: string, message: string): Promise<number> {
+    if (!this.isReady() || !client) return 0;
+    try {
+      return await client.publish(channel, message);
+    } catch (err: any) {
+      logger.warn(`[Redis] PUBLISH error on channel ${channel}: ${err.message}`);
+      return 0;
+    }
+  },
+
+  /**
+   * Creates a dedicated Redis connection for Pub/Sub subscriptions.
+   * Returns null when REDIS_URL is not configured.
+   */
+  createSubscriberClient(): Redis | null {
+    if (!env.redisUrl) return null;
+    try {
+      const sub = new Redis(env.redisUrl, {
+        lazyConnect: true,
+        maxRetriesPerRequest: 2,
+        retryStrategy: (times) => {
+          if (times > 3) {
+            logger.warn(`[Redis:Sub] Connection retry limit reached (${times}). Pausing retries.`);
+            return null;
+          }
+          return Math.min(times * 500, 2000);
+        },
+      });
+      sub.on('error', (err) => {
+        logger.warn(`[Redis:Sub] Subscriber connection error: ${err.message}`);
+      });
+      return sub;
+    } catch (err: any) {
+      logger.warn(`[Redis:Sub] Failed to create subscriber client: ${err.message}`);
+      return null;
     }
   },
 

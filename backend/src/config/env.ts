@@ -43,11 +43,13 @@ export const env: Config = {
   indexerEnabled: process.env.INDEXER_ENABLED !== 'false',
 };
 
-// Optionally validate required variables here
-const requiredKeys: (keyof Config)[] = ['supabaseUrl', 'supabaseServiceKey'];
-for (const key of requiredKeys) {
-  const value = env[key];
-  if (!value || (typeof value === 'string' && value.includes('placeholder'))) {
-    console.warn(`[WARN] Environment variable for ${key} is using a placeholder or is missing!`);
+// Only warn about placeholder Supabase credentials when DATABASE_URL is not configured for direct Prisma access
+if (!env.databaseUrl) {
+  const requiredKeys: (keyof Config)[] = ['supabaseUrl', 'supabaseServiceKey'];
+  for (const key of requiredKeys) {
+    const value = env[key];
+    if (!value || (typeof value === 'string' && value.includes('placeholder'))) {
+      console.warn(`[WARN] Environment variable for ${key} is using a placeholder or is missing!`);
+    }
   }
 }

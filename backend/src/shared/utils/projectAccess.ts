@@ -1,4 +1,6 @@
+import { prisma } from '../../config/prisma.js';
 import { supabase } from '../../config/supabase.js';
+import { isPrismaEnabled, mapPrismaProjectToWire } from '../repositories/types.js';
 import { logger } from './logger.js';
 
 export interface ProjectParticipantsInfo {
@@ -28,6 +30,34 @@ export async function getProjectParticipants(
   projectId: string,
   extraColumns: string[] = []
 ): Promise<ProjectParticipantsInfo | null> {
+  if (isPrismaEnabled()) {
+    const project = await prisma.project.findUnique({
+      where: { id: projectId },
+      include: {
+        client: { select: { stellarAddress: true } },
+        freelancer: { select: { stellarAddress: true } },
+        arbiter: { select: { stellarAddress: true } },
+      },
+    });
+    if (!project) return null;
+
+    const proj = mapPrismaProjectToWire(project);
+    const clientAddress = project.client?.stellarAddress;
+    const freelancerAddress = project.freelancer?.stellarAddress;
+    const arbiterAddress = project.arbiter?.stellarAddress;
+    const participantAddresses = [clientAddress, freelancerAddress, arbiterAddress]
+      .filter(Boolean)
+      .map((a) => a!.toUpperCase());
+
+    return {
+      project: proj,
+      clientAddress,
+      freelancerAddress,
+      arbiterAddress,
+      participantAddresses,
+    };
+  }
+
   const columns = [BASE_PROJECT_COLUMNS, ...extraColumns].join(', ');
   const { data: project, error: pError } = await supabase
     .from('projects')

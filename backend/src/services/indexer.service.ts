@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto';
 import { rpc, scValToNative, xdr } from '@stellar/stellar-sdk';
 import { supabase } from '../config/supabase.js';
 import { prisma } from '../config/prisma.js';
@@ -6,6 +7,13 @@ import { logger } from '../shared/utils/logger.js';
 import { invalidateCache } from '../shared/middleware/cache.js';
 import { createNotification } from '../modules/notifications/notification.service.js';
 import { realtimeService } from './realtime.service.js';
+import {
+  distributedLock,
+  DistributedLockManager,
+  type LockLease,
+} from '../shared/utils/distributedLock.js';
+
+export const INDEXER_LOCK_KEY = 'trustpay:lock:soroban-indexer';
 
 export interface ParsedEvent {
   id: string;
@@ -572,6 +580,11 @@ export class SorobanIndexerService {
   private rpcServer: rpc.Server;
   private contractId: string;
   private pollIntervalMs: number;
+  private lockManager: DistributedLockManager;
+  private lockKey: string;
+  private lockTtlMs: number;
+  private instanceToken: string;
+  private activeLease: LockLease | null = null;
   private timer: NodeJS.Timeout | null = null;
   private isProcessing = false;
   private currentLedger: number = 0;
@@ -586,6 +599,10 @@ export class SorobanIndexerService {
     rpcUrl?: string;
     contractId?: string;
     pollIntervalMs?: number;
+    lockManager?: DistributedLockManager;
+    lockKey?: string;
+    lockTtlMs?: number;
+    instanceToken?: string;
   }) {
     const rpcUrl = options?.rpcUrl || env.sorobanRpcUrl || 'https://soroban-testnet.stellar.org';
     this.rpcServer = new rpc.Server(rpcUrl, {
@@ -593,6 +610,10 @@ export class SorobanIndexerService {
     });
     this.contractId = options?.contractId || env.escrowContractId;
     this.pollIntervalMs = options?.pollIntervalMs || env.indexerPollIntervalMs || 5000;
+    this.lockManager = options?.lockManager || distributedLock;
+    this.lockKey = options?.lockKey || INDEXER_LOCK_KEY;
+    this.lockTtlMs = options?.lockTtlMs || Math.max(this.pollIntervalMs * 2, 10000);
+    this.instanceToken = options?.instanceToken || randomUUID();
   }
 
   public getStats(): IndexerStats {
@@ -622,11 +643,23 @@ export class SorobanIndexerService {
 
   /**
    * Executes a single polling cycle: fetches unindexed events and updates database.
+   * Only the replica holding the distributed leader lock executes RPC polling (#364).
    */
   public async pollEventsOnce(): Promise<number> {
     if (this.isProcessing) {
       return 0;
     }
+
+    const lease = await this.lockManager.acquireOrRenew(
+      this.lockKey,
+      this.instanceToken,
+      this.lockTtlMs
+    );
+    if (!lease) {
+      this.activeLease = null;
+      return 0;
+    }
+    this.activeLease = lease;
 
     this.isProcessing = true;
     this.stats.lastPollTimestamp = Date.now();
@@ -710,7 +743,7 @@ export class SorobanIndexerService {
   }
 
   /**
-   * Stops the background indexer loop.
+   * Stops the background indexer loop and releases any active leader lock immediately.
    */
   public stop(): void {
     if (this.timer) {
@@ -718,6 +751,13 @@ export class SorobanIndexerService {
       this.timer = null;
     }
     this.stats.isRunning = false;
+    if (this.activeLease) {
+      const leaseToRelease = this.activeLease;
+      this.activeLease = null;
+      this.lockManager.release(leaseToRelease).catch((err) => {
+        logger.warn(`[Indexer] Failed to release leader lock on stop: ${err?.message || err}`);
+      });
+    }
     logger.info('[Indexer] Stopped Soroban RPC Event Indexer.');
   }
 }
