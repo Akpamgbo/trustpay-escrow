@@ -2,7 +2,7 @@ import { randomUUID } from 'crypto';
 
 /**
  * Minimal in-memory stand-in for the Supabase query builder used by the controllers.
- * Supports select/insert/update/delete with eq/neq/in/is filters, single/maybeSingle,
+ * Supports select/insert/update/delete with eq/neq/in/is/or filters, single/maybeSingle,
  * and simple `alias:fk(...)` embedded relations. Column projections are ignored (full rows
  * are returned), which is sufficient for authorization and state-machine tests.
  */
@@ -62,6 +62,12 @@ class FakeQuery implements PromiseLike<{ data: any; error: any; count?: number }
     this.filters.push((r) => (val === null ? r[col] === null || r[col] === undefined : r[col] === val));
     return this;
   }
+  /** Supports the `col.eq.val,col.eq.val` form. */
+  or(expr: string) {
+    const terms = expr.split(',').map((t) => t.split('.eq.'));
+    this.filters.push((r) => terms.some(([col, val]) => String(r[col]) === val));
+    return this;
+  }
   order() {
     return this;
   }
@@ -84,13 +90,13 @@ class FakeQuery implements PromiseLike<{ data: any; error: any; count?: number }
   private embed(row: Row): Row {
     const out = { ...row };
     for (const [, alias, fk] of this.columns.matchAll(RELATION_RE)) {
-      const related = this.db.table(alias).find((r) => r.id === row[fk]);
+      const related = (this.db.hasTable(alias) ? this.db.table(alias) : this.db.table(`${alias}s`)).find((r) => r.id === row[fk]);
       out[alias] = related ? { ...related } : null;
     }
     return out;
   }
 
-  private execute(): { data: any; error: any } {
+  private execute(): { data: any; error: any; count?: number } {
     const injected = this.db.takeFailure(this.table, this.op);
     if (injected) {
       this.db.log.push({ table: this.table, op: this.op, payload: this.payload, count: 0 });
@@ -141,7 +147,7 @@ class FakeQuery implements PromiseLike<{ data: any; error: any; count?: number }
     this.db.log.push({ table: this.table, op: this.op, payload: this.payload, count: result.length });
     const data = result.map((r) => this.embed(r));
 
-    if (this.mode === 'many') return { data, error: null };
+    if (this.mode === 'many') return { data, error: null, count: data.length };
     if (data.length === 1) return { data: data[0], error: null };
     if (data.length === 0 && this.mode === 'maybeSingle') return { data: null, error: null };
     return { data: null, error: { code: 'PGRST116', message: `expected 1 row, got ${data.length}` } };
@@ -177,6 +183,10 @@ export class FakeSupabase {
     );
     this.log = [];
     this.failures = [];
+  }
+
+  hasTable(name: string): boolean {
+    return Boolean(this.tables[name]);
   }
 
   table(name: string): Row[] {

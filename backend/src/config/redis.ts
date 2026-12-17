@@ -127,15 +127,22 @@ export const redisCache = {
       });
 
       const keysToDelete: string[] = [];
-      stream.on('data', (resultKeys: string[]) => {
-        keysToDelete.push(...resultKeys);
-      });
-
-      stream.on('end', async () => {
-        if (keysToDelete.length > 0 && client) {
-          await client.del(...keysToDelete);
-          logger.debug(`[Redis] Invalidated ${keysToDelete.length} keys matching pattern: ${pattern}`);
-        }
+      await new Promise<void>((resolve, reject) => {
+        stream.on('data', (resultKeys: string[]) => {
+          keysToDelete.push(...resultKeys);
+        });
+        stream.on('error', reject);
+        stream.on('end', async () => {
+          try {
+            if (keysToDelete.length > 0 && client) {
+              await client.del(...keysToDelete);
+              logger.debug(`[Redis] Invalidated ${keysToDelete.length} keys matching pattern: ${pattern}`);
+            }
+            resolve();
+          } catch (error) {
+            reject(error);
+          }
+        });
       });
     } catch (err: any) {
       logger.warn(`[Redis] delByPattern error for pattern ${pattern}: ${err.message}`);
